@@ -1,4 +1,35 @@
-<br>
+<p align="center">
+  <a href="https://github.com/hengshu-credit/hscredit">
+    <img src="assets/hscredit-loading.svg" alt="衡枢真信" width="200">
+  </a>
+</p>
+
+<p align="center"><strong>面向信贷全生命周期的量化风控工具箱</strong></p>
+
+<p align="center">🔍 鉴真伪 · 📊 斟信用 · ⚖️ 衡风险 · 🎯 枢定策</p>
+
+> **项目简介 · 这是用来干嘛的？**
+>
+> **Codex Overload Fix** 是一个运行在本机的跨平台轻量级 **OpenAI Codex 满载重试与流式缓冲中继**（支持 Windows · macOS · Linux）。在日常使用 Codex Desktop / Codex CLI 驱动多步复杂开发任务（如构建与维护 [`hscredit`](https://github.com/hengshu-credit/hscredit) 等工程）时，服务端高峰期常会返回 `Selected model is at capacity. Please try a different model.`（`server_is_overloaded`）或因协议变更卡在“正在思考”，导致长耗时任务中途中断。本工具在本地无感拦截此类容量过载并自动重试，让多轮 Agent 任务从头跑到尾不断流。
+>
+> **有什么用？**
+> - **整段缓冲，中途过载也能无感重试**：默认先在本地缓冲完整 SSE 回复（上限 `120s` / `64 MiB`），无论是首包拒绝还是输出中途触发容量过载，都会自动丢弃残片并以 `1s~8s` 快速指数退避重试，确认完整无误后再一次性放行给 Codex。
+> - **跨平台开箱即用，环境自动适配**：仅依赖 Python 3.9+ 标准库；自动识别并实时跟随 Windows / macOS / Linux 系统代理与环境变量（支持直连自动回退），端口冲突时自动在 `8787..8799` 分配空闲端口。
+> - **切号工具配置防丢自愈**：内置跨平台配置守护，搭配 Cockpit Tools、CC Switch 等工具切换账号导致 `~/.codex/config.toml` 中的 `openai_base_url` 被覆盖清空时，会在约 2 秒内自动恢复中继接管。
+> - **纯本地零侵入，安全可逆**：仅在 `127.0.0.1` 转发请求，不上传、不留存任何对话内容或账号凭证；卸载时字节级还原原始配置文件。
+>
+> **怎么用？**
+> 1. **一键安装（Windows / macOS / Linux 通用）**：
+>    ```bash
+>    git clone https://github.com/itlubber/codex-overload-fix.git
+>    cd codex-overload-fix
+>    python3 install.py          # Windows 下也可直接运行: python install.py
+>    ```
+>    安装完成后**重启一次 Codex** 即可生效（后台服务会随系统登录自动常驻）。
+> 2. **查看监控面板（可选）**：运行 `python3 dashboard/server.py --open` 打开本地可视化面板，实时查看请求量与自动吞掉的过载重试次数。
+> 3. **一键卸载还原**：运行 `python3 uninstall.py`（Windows 运行 `python uninstall.py`）即可停止后台服务并恢复原始 `config.toml`。
+
+<hr>
 
 <h1 align="center">Codex Overload Fix</h1>
 
@@ -8,7 +39,7 @@
 
 <p align="center"><sub>Local only &nbsp; / &nbsp; Python 3.9+ &nbsp; / &nbsp; Windows · macOS · Linux &nbsp; / &nbsp; MIT</sub></p>
 
-<p align="center"><a href="https://github.com/NewBeeM4n/codex-overload-fix/releases/latest"><strong>Download latest release</strong></a> &nbsp; · &nbsp; <a href="https://github.com/NewBeeM4n/codex-overload-fix/releases/download/v1.5.1/codex-overload-fix-skill-1.5.1.zip">Download Skill bundle</a></p>
+<p align="center"><a href="https://github.com/itlubber/codex-overload-fix"><strong>GitHub Repository</strong></a> &nbsp; · &nbsp; <a href="https://github.com/hengshu-credit/hscredit">hscredit</a></p>
 
 <p align="center"><a href="#quick-start">Quick start</a> · <a href="#use-through-a-skill">Install as a Skill</a> · <a href="#optional-local-dashboard">Dashboard</a> · <a href="#contributors">Contributors</a></p>
 
