@@ -64,7 +64,7 @@ def metrics(path, minutes=60, now=None):
                 detail = result[3]
                 if detail.startswith('retryable ('):
                     category = 'retries'
-                elif detail == 'ok, streaming':
+                elif detail == 'ok, streaming' or detail.startswith('ok, buffered'):
                     category = 'started'
                 elif re.fullmatch(r'upstream [45]\d\d, passthrough(?: \([^\r\n]*\))?', detail):
                     category = 'http_errors'

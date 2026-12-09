@@ -15,6 +15,7 @@ Previously the relay committed after buffering 256 KiB, even if a large setup ev
 ## Current behavior / 当前行为
 
 - The default prelude cap is now **1 MiB**. Manual launches may set --prelude-limit (1 to 16777216 bytes). Existing time budgets still apply. Any actual output, reasoning, tool activity or unknown event still commits conservatively. A larger cap is bounded memory per concurrent request, not unlimited buffering.
+- Installed relays enable `--buffer-response`: SSE bytes are held until the response ends, an overload is found, or the 120-second / 64 MiB handoff limit is reached. An overload found anywhere before handoff discards the held bytes and retries the POST. Hitting either limit commits the held bytes and continues streaming without replay.
 - If the cap forces forwarding, the log records prelude_cap_hit. No subsequent error causes the relay to replay that POST.
 - Diagnostic framing retains at most 256 KiB of event data, discards an oversized event through its actual blank-line delimiter, and resumes at the next event. It never treats a fragment of a discarded event as a new event. The summary includes skipped_events, an allowlisted error code and retry_after seconds. Oversized error events themselves cannot be classified by diagnostics; none is not proof of success.
 - Overload error.headers retry-after (seconds or HTTP date) and retry-after-ms (milliseconds) are read for both bare error and response.failed envelopes. The longest valid HTTP/event delay wins, bounded to one day. Invalid/nonfinite/negative hints do not schedule negative or unbounded waits. Hints do not distinguish overload from size-based admission; the relay does not infer a cause from their length.
@@ -24,6 +25,7 @@ Previously the relay committed after buffering 256 KiB, even if a large setup ev
 对应中文说明：
 
 - 默认预读上限改为 **1 MiB**；手动启动可用 --prelude-limit 调整（1 至 16777216 字节），原有时间预算继续生效。有实际输出、推理、工具活动或未知事件时仍保守地开始转发。提高上限会增加每个并发请求的内存占用。
+- 已安装的中继启用 `--buffer-response`：SSE 字节会缓冲到响应结束、发现过载，或达到 120 秒 / 64 MiB 的交接上限。交接前任意位置发现过载都会丢弃已缓冲字节并重发 POST；达到任一上限则提交已缓冲内容并继续流式转发，不再重放。
 - 达到上限而开始转发会记录 prelude_cap_hit；之后出现错误也不会重发该 POST。
 - 诊断解析器最多保留 256 KiB 的事件数据，超大事件会被丢弃至真正的空行分隔符，然后恢复解析下一事件，不会把半截 JSON 当新事件。摘要记录跳过事件数、白名单错误码和重试等待秒数；超大错误事件本身仍可能无法识别，terminal=none 不代表成功。
 - 读取裸 error 或 response.failed 中 error.headers 的 retry-after / retry-after-ms，与 HTTP 头取最长有效等待值，最长一天；不因长退避就推断为体积拒绝。

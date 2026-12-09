@@ -96,6 +96,7 @@ class RelayTests(unittest.TestCase):
             upstream_host='127.0.0.1', upstream_port=self.upstream.server_port,
             upstream_scheme='http', upstream_prefix='', proxy=None, log='',
             total_budget=3, max_attempts=1, timeout=2, commit_deadline=2,
+            buffer_response=False, buffer_timeout=1, buffer_limit=1024 * 1024,
             backoff_max=0, backoff_base=0, identity_key=b'', relay_digest='')
 
     def request(self):
@@ -113,6 +114,89 @@ class RelayTests(unittest.TestCase):
         relay.ARGS.max_attempts = 2
         status, _, body = self.request()
         self.assertEqual((status, body, MockUpstream.calls), (200, ok, 2))
+
+    def test_buffered_response_retries_overload_after_output(self):
+        relay.ARGS.buffer_response = True
+        relay.ARGS.buffer_timeout = 1
+        relay.ARGS.max_attempts = 2
+        first = event({'type': 'response.output_text.delta', 'delta': 'discard me'})
+        overload = event({'type': 'error', 'error': {'code': 'server_is_overloaded'}})
+        second = event({'type': 'response.output_text.delta', 'delta': 'kept'})
+        complete = event({'type': 'response.completed'})
+        MockUpstream.queued = [
+            (200, 'text/event-stream', first + overload),
+            (200, 'text/event-stream', second + complete),
+        ]
+        status, _, body = self.request()
+        self.assertEqual((status, body, MockUpstream.calls), (200, second + complete, 2))
+
+    def test_buffered_response_without_content_type_sets_event_stream_and_retries_unterminated_overload(self):
+        relay.ARGS.buffer_response = True
+        relay.ARGS.buffer_timeout = 1
+        relay.ARGS.max_attempts = 2
+        first = event({'type': 'response.output_text.delta', 'delta': 'discard me'})
+        unterminated_overload = b'data: {"type":"error","error":{"code":"server_is_overloaded"}}\n'
+        second = event({'type': 'response.output_text.delta', 'delta': 'kept'})
+        complete = event({'type': 'response.completed'})
+
+        def omit_ctype_first(handler):
+            handler.send_response(200)
+            handler.end_headers()
+            handler.wfile.write(first + unterminated_overload)
+            handler.wfile.flush()
+
+        def omit_ctype_second(handler):
+            handler.send_response(200)
+            handler.end_headers()
+            handler.wfile.write(second + complete)
+            handler.wfile.flush()
+
+        MockUpstream.queued = [
+            (200, 'text/event-stream', omit_ctype_first),
+            (200, 'text/event-stream', omit_ctype_second),
+        ]
+        status, headers, body = self.request()
+        self.assertEqual((status, body, MockUpstream.calls), (200, second + complete, 2))
+        self.assertIn('text/event-stream', headers.get('Content-Type', ''))
+
+    def test_buffer_timeout_commits_existing_bytes_and_continues_stream(self):
+        relay.ARGS.buffer_response = True
+        relay.ARGS.buffer_timeout = 0.2
+        relay.ARGS.timeout = 2
+        head = event({'type': 'response.output_text.delta', 'delta': 'head'})
+        tail = event({'type': 'response.completed'})
+
+        def slow_stream(handler):
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'text/event-stream')
+            handler.end_headers()
+            handler.wfile.write(head)
+            handler.wfile.flush()
+            time.sleep(0.45)
+            handler.wfile.write(tail)
+            handler.wfile.flush()
+
+        MockUpstream.queued = [(200, 'text/event-stream', slow_stream)]
+        status, _, body = self.request()
+        self.assertEqual((status, body, MockUpstream.calls), (200, head + tail, 1))
+
+    def test_buffer_timeout_with_no_bytes_starts_the_response(self):
+        relay.ARGS.buffer_response = True
+        relay.ARGS.buffer_timeout = 0.2
+        relay.ARGS.timeout = 2
+        payload = event({'type': 'response.completed'})
+
+        def delayed_stream(handler):
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'text/event-stream')
+            handler.end_headers()
+            time.sleep(0.45)
+            handler.wfile.write(payload)
+            handler.wfile.flush()
+
+        MockUpstream.queued = [(200, 'text/event-stream', delayed_stream)]
+        status, _, body = self.request()
+        self.assertEqual((status, body, MockUpstream.calls), (200, payload, 1))
 
     def test_large_lifecycle_echo_can_retry_before_output(self):
         setup = event({'type': 'response.created', 'response': {'output': [], 'tools': 'x' * 817000}})
@@ -148,20 +232,20 @@ class RelayTests(unittest.TestCase):
         self.assertIn('code=server_is_overloaded; retry_after=355s; skipped_events=1', output.getvalue())
         self.assertNotIn('PRIVATE', output.getvalue())
 
-    def test_embedded_retry_hint_outlives_budget_without_resend_or_header_changes(self):
+    def test_embedded_long_sse_retry_hint_is_ignored_for_fast_retry_without_header_leak(self):
         for kind in ('error', 'response.failed'):
             with self.subTest(kind=kind):
                 error = {'code': 'server_is_overloaded', 'headers': {'retry-after-ms': '355000'}}
                 doc = {'type': kind, 'error': error} if kind == 'error' else {'type': kind, 'response': {'error': error}}
                 payload = event(doc)
+                ok = event({'type': 'response.completed'})
                 MockUpstream.calls = 0
-                MockUpstream.queued = [(200, 'text/event-stream', payload)]
-                relay.ARGS.max_attempts = 3
-                relay.ARGS.total_budget = 0.15
+                MockUpstream.queued = [(200, 'text/event-stream', payload), (200, 'text/event-stream', ok)]
+                relay.ARGS.max_attempts = 2
+                relay.ARGS.total_budget = 1.0
                 started = time.monotonic()
                 status, headers, body = self.request()
-                self.assertEqual((status, body, MockUpstream.calls), (200, payload, 1))
-                self.assertEqual(headers['Retry-After'], '0')
+                self.assertEqual((status, body, MockUpstream.calls), (200, ok, 2))
                 self.assertNotIn('retry-after-ms', {k.lower() for k in headers})
                 self.assertLess(time.monotonic() - started, 1)
 
@@ -436,9 +520,8 @@ class FramingAndCancellationTests(unittest.TestCase):
                 worker.join(2)
 
     def test_https_stream_survives_read_polling_and_commit_deadline(self):
-        openssl = shutil.which('openssl')
-        if not openssl and Path(r'C:\Program Files\Git\usr\bin\openssl.exe').exists():
-            openssl = r'C:\Program Files\Git\usr\bin\openssl.exe'
+        git_openssl = Path(r'C:\Program Files\Git\usr\bin\openssl.exe')
+        openssl = str(git_openssl) if git_openssl.exists() else shutil.which('openssl')
         if not openssl:
             self.skipTest('openssl not available for disposable TLS fixture')
         with tempfile.TemporaryDirectory() as tmp:

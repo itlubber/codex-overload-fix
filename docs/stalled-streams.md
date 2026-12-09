@@ -18,6 +18,9 @@ Use your actual HTTP proxy port; omit --proxy when no proxy is needed. Stop any 
 | --- | --- | --- |
 | --stream-idle-timeout | Inherits --timeout (600 seconds by default) | Maximum wait for upstream bytes in an uncompressed HTTP 200 SSE body, before and after forwarding starts |
 | --commit-deadline | 120 seconds | Maximum time to buffer the response head before forwarding starts |
+| --buffer-response | Installer default | Buffer the whole SSE response so an overload that arrives after output can be retried |
+| --buffer-timeout | 120 seconds | Handoff time for `--buffer-response`; buffered bytes then begin streaming |
+| --buffer-limit | 64 MiB | Maximum SSE bytes held by `--buffer-response` before handoff |
 | --total-budget | 300 seconds | Overall budget before forwarding starts, including retries and backoff |
 
 The earliest applicable deadline wins. The new option does not shorten connection establishment, response-header waits, JSON responses, or compressed responses. It resets on upstream byte activity, including SSE comments/heartbeats. It does not detect a semantic stall when the server keeps sending bytes. A shorter value can interrupt legitimate silent reasoning; keep the defaults unless the tradeoff is useful for your workload. This option does not bypass quota or service-side restrictions.

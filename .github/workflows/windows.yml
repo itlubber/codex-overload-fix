@@ -7,6 +7,9 @@ on:
       - 'scripts/install.ps1'
       - 'scripts/uninstall.ps1'
       - 'scripts/configure_codex.py'
+      - 'scripts/guard_config.py'
+      - 'install.py'
+      - 'uninstall.py'
       - 'relay/**'
       - 'tests/**'
       - 'dashboard/**'
@@ -17,6 +20,9 @@ on:
       - 'scripts/install.ps1'
       - 'scripts/uninstall.ps1'
       - 'scripts/configure_codex.py'
+      - 'scripts/guard_config.py'
+      - 'install.py'
+      - 'uninstall.py'
       - 'relay/**'
       - 'tests/**'
       - 'dashboard/**'
@@ -53,7 +59,7 @@ jobs:
       - name: Syntax of every script
         shell: pwsh
         run: |
-          python -m py_compile scripts/configure_codex.py relay/relay.py relay/identity.py tests/test_configure_codex.py tests/test_relay.py
+          python -m py_compile install.py uninstall.py scripts/configure_codex.py scripts/guard_config.py relay/relay.py relay/identity.py tests/test_configure_codex.py tests/test_relay.py
           foreach ($f in 'scripts/install.ps1', 'scripts/uninstall.ps1', 'scripts/windows-autostart.ps1') {
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(

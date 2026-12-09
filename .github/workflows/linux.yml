@@ -5,6 +5,9 @@ on:
     paths:
       - 'scripts/*.sh'
       - 'scripts/configure_codex.py'
+      - 'scripts/guard_config.py'
+      - 'install.py'
+      - 'uninstall.py'
       - 'relay/**'
       - 'tests/**'
       - 'dashboard/**'
@@ -13,6 +16,9 @@ on:
     paths:
       - 'scripts/*.sh'
       - 'scripts/configure_codex.py'
+      - 'scripts/guard_config.py'
+      - 'install.py'
+      - 'uninstall.py'
       - 'relay/**'
       - 'tests/**'
       - 'dashboard/**'

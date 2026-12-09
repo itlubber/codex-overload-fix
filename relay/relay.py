@@ -26,11 +26,13 @@ import random
 import select
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
 import zlib
 from urllib.parse import urlsplit, parse_qs
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOP_BY_HOP = {
@@ -128,6 +130,10 @@ class ResponseHeaders(dict):
     event_retry_after = 0.0
 
 
+class BufferTimeout(OSError):
+    """The whole-response buffer reached its handoff deadline."""
+
+
 def retry_after(headers):
     normalized = {str(k).lower(): v for k, v in headers.items()}
     delays = [getattr(headers, "event_retry_after", 0.0)]
@@ -177,6 +183,8 @@ class InterruptibleReader(io.RawIOBase):
         while True:
             if self.watch.reason:
                 raise OSError(self.watch.reason)
+            if self.watch.release_requested:
+                raise BufferTimeout("response buffer deadline")
             if time.monotonic() >= deadline:
                 raise TimeoutError('upstream idle timeout')
             try:
@@ -207,6 +215,8 @@ class ConnectionWatch:
         self.conn, self.cancelled, self.deadline = conn, cancelled, deadline
         self.sock = None
         self.committed = False
+        self.release_requested = False
+        self.release_on_deadline = False
         self.stream_idle_timeout = None
         self.reason = None
         self.lock = threading.Lock()
@@ -220,7 +230,10 @@ class ConnectionWatch:
                 if self.cancelled():
                     self.reason = "client closed"
                 elif not self.committed and time.monotonic() >= self.deadline:
-                    self.reason = "deadline"
+                    if self.release_on_deadline:
+                        self.release_requested = True
+                    else:
+                        self.reason = "deadline"
                 if not self.reason:
                     continue
                 sock = self.sock or self.conn.sock
@@ -234,6 +247,7 @@ class ConnectionWatch:
             if self.reason:
                 raise OSError(self.reason)
             self.committed = True
+            self.release_requested = False
 
     def close(self):
         self.done.set()
@@ -262,13 +276,117 @@ def log(msg):
 
 
 ARGS = None
+_SYS_PROXY_CACHE = [0.0, None]
+
+
+def parse_proxy_addr(value):
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip()
+    low = raw.lower()
+    if low in ("", "auto", "none", "direct", "off"):
+        return None
+    if "://" in raw:
+        scheme, _, rest = raw.partition("://")
+        if scheme.lower() not in ("http", "https"):
+            return None
+        raw = rest
+    raw = raw.split("/", 1)[0].strip()
+    if "@" in raw:
+        raw = raw.rsplit("@", 1)[1]
+    host, _, port_s = raw.partition(":")
+    if not host:
+        return None
+    try:
+        return (host, int(port_s or 80))
+    except ValueError:
+        return None
+
+
+def _detect_linux_desktop_proxy():
+    # systemd --user units do not inherit ~/.bashrc exports; check /etc/environment
+    # and GNOME gsettings manual HTTP(S) proxy when env/getproxies() is empty.
+    try:
+        if os.path.isfile("/etc/environment"):
+            with open("/etc/environment", "r", encoding="utf-8", errors="ignore") as fh:
+                env_map = {}
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    k, _, v = line.partition("=")
+                    env_map[k.strip()] = v.strip().strip('"').strip("'")
+                cand = (env_map.get("HTTPS_PROXY") or env_map.get("https_proxy")
+                        or env_map.get("HTTP_PROXY") or env_map.get("http_proxy") or "")
+                parsed = parse_proxy_addr(cand)
+                if parsed:
+                    return parsed
+    except OSError:
+        pass
+    try:
+        mode = subprocess.run(
+            ["gsettings", "get", "org.gnome.system.proxy", "mode"],
+            capture_output=True, text=True, timeout=0.5, check=False,
+        ).stdout.strip().strip("'")
+        if mode == "manual":
+            for proto in ("https", "http"):
+                host = subprocess.run(
+                    ["gsettings", "get", f"org.gnome.system.proxy.{proto}", "host"],
+                    capture_output=True, text=True, timeout=0.5, check=False,
+                ).stdout.strip().strip("'")
+                port = subprocess.run(
+                    ["gsettings", "get", f"org.gnome.system.proxy.{proto}", "port"],
+                    capture_output=True, text=True, timeout=0.5, check=False,
+                ).stdout.strip()
+                if host and port.isdigit() and int(port) > 0:
+                    return (host, int(port))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def detect_system_proxy():
+    now = time.monotonic()
+    if now - _SYS_PROXY_CACHE[0] < 3.0:
+        return _SYS_PROXY_CACHE[1]
+    detected = None
+    try:
+        proxies = urllib.request.getproxies()
+        candidate = proxies.get("https") or proxies.get("http") or ""
+        detected = parse_proxy_addr(candidate)
+        if not detected and sys.platform.startswith("linux"):
+            detected = _detect_linux_desktop_proxy()
+    except Exception:
+        detected = None
+    _SYS_PROXY_CACHE[0] = now
+    _SYS_PROXY_CACHE[1] = detected
+    return detected
+
+
+def resolve_proxy():
+    if ARGS.upstream_host in ("127.0.0.1", "localhost", "::1"):
+        return None
+    cfg = getattr(ARGS, "proxy", None)
+    if cfg == "none":
+        return None
+    if isinstance(cfg, tuple):
+        try:
+            with socket.create_connection(cfg, timeout=0.15):
+                return cfg
+        except OSError:
+            fallback = detect_system_proxy()
+            return fallback if fallback else cfg
+    return detect_system_proxy()
 
 
 def upstream_connection(timeout):
     host = ARGS.upstream_host
     port = ARGS.upstream_port
-    if ARGS.proxy:
-        phost, pport = ARGS.proxy
+    proxy = resolve_proxy()
+    if proxy:
+        phost, pport = proxy
         conn = http.client.HTTPSConnection(phost, pport, timeout=timeout)
         conn.set_tunnel(host, port)
         return conn
@@ -328,18 +446,21 @@ def classify_event(payload):
     if (kind == "response.output_item.added" and isinstance(item, dict)
             and item.get("type") == "message" and item.get("role") == "assistant"
             and item.get("content") == []
-            and set(item) <= {"id", "type", "role", "status", "content", "phase"}):
+            and set(item) <= {"id", "type", "role", "status", "content", "phase",
+                              "metadata", "internal_chat_message_metadata_passthrough"}):
         return None, None
     return "commit", "output event"
 
 
 def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
-            stream_idle_timeout=None):
+            stream_idle_timeout=None, buffer_response=False):
     """Preserve response bytes; retry explicit refusals or pre-send connect errors."""
     conn = upstream_connection(min(timeout, max(0.05, commit_by - time.monotonic())))
     watch = ConnectionWatch(conn, cancelled, commit_by)
     retained = False
     resp = None
+    buffered = bytearray()
+    parser = None
     try:
         try:
             conn.connect()
@@ -361,15 +482,57 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
             return mode, resp.status, response_headers, data, None, "http " + str(resp.status)
         ctype = resp.getheader("Content-Type", "").lower()
         encoding = resp.getheader("Content-Encoding", "identity").lower()
-        if "text/event-stream" not in ctype or encoding not in ("", "identity"):
+        if (ctype and "text/event-stream" not in ctype) or encoding not in ("", "identity"):
             # No SSE inspection of JSON, binary, or compressed bodies.
             watch.commit()
             conn._relay_watch = watch
             retained = True
             return "stream", 200, response_headers, b"", conn, resp
         watch.stream_idle_timeout = stream_idle_timeout
+        if buffer_response:
+            # Hold the complete SSE response until EOF so a late overload event
+            # can still discard this attempt and replay the request safely.
+            watch.release_on_deadline = True
+            buffer_limit = getattr(ARGS, "buffer_limit", 64 * 1024 * 1024)
+            parser = SSEFrames(max_bytes=buffer_limit)
+            while True:
+                if len(buffered) >= buffer_limit:
+                    watch.commit()
+                    conn._relay_buffer_cap_hit = True
+                    conn._relay_watch = watch
+                    retained = True
+                    return "stream", 200, response_headers, bytes(buffered), conn, resp
+                chunk = resp.read1(min(65536, buffer_limit - len(buffered)))
+                if not chunk:
+                    if not buffered:
+                        return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: upstream ended before output\n", None, "early EOF"
+                    for payload in parser.feed(b"\n\n"):
+                        if not payload:
+                            continue
+                        verdict, info = classify_event(payload)
+                        if verdict == "retry":
+                            _, error = event_details(payload)
+                            response_headers.event_retry_after = event_delay(error)
+                            return "retry", 200, response_headers, bytes(buffered), None, info
+                    return "buffered", 200, response_headers, bytes(buffered), None, None
+                buffered.extend(chunk)
+                if not ctype:
+                    stripped = buffered.lstrip()
+                    if stripped and not stripped.startswith((b"event:", b"data:", b":")):
+                        watch.commit()
+                        conn._relay_watch = watch
+                        retained = True
+                        return "stream", 200, response_headers, bytes(buffered), conn, resp
+                for payload in parser.feed(chunk):
+                    if not payload:
+                        continue
+                    verdict, info = classify_event(payload)
+                    if verdict == "retry":
+                        _, error = event_details(payload)
+                        response_headers.event_retry_after = event_delay(error)
+                        return "retry", 200, response_headers, bytes(buffered), None, info
         prelude = bytearray()
-        prelude_limit = getattr(ARGS, "prelude_limit", 1048576)
+        prelude_limit = getattr(ARGS, "prelude_limit", 4194304)
         parser = SSEFrames(max_bytes=prelude_limit)
         while True:
             chunk = resp.read1(min(65536, prelude_limit - len(prelude)))
@@ -377,6 +540,13 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
                 # EOF is not evidence of overload. Surface it without replay.
                 return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: upstream ended before output\n", None, "early EOF"
             prelude.extend(chunk)
+            if not ctype:
+                stripped = prelude.lstrip()
+                if stripped and not stripped.startswith((b"event:", b"data:", b":")):
+                    watch.commit()
+                    conn._relay_watch = watch
+                    retained = True
+                    return "stream", 200, response_headers, bytes(prelude), conn, resp
             for payload in parser.feed(chunk):
                 if not payload:
                     continue
@@ -395,7 +565,25 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
                 conn._relay_watch = watch
                 retained = True
                 return "stream", 200, response_headers, bytes(prelude), conn, resp
+    except BufferTimeout:
+        if resp is not None and buffer_response and not watch.reason:
+            watch.commit()
+            conn._relay_buffer_timeout_hit = True
+            conn._relay_watch = watch
+            retained = True
+            return "stream", 200, response_headers, bytes(buffered), conn, resp
+        reason = watch.reason or "response buffer deadline"
+        return "passthrough", 504, {"Content-Type": "text/plain"}, b"relay: upstream interrupted; request not replayed\n", None, reason
     except (OSError, ValueError, http.client.HTTPException) as exc:
+        if parser is not None and not watch.reason:
+            for payload in parser.feed(b"\n\n"):
+                if not payload:
+                    continue
+                verdict, info = classify_event(payload)
+                if verdict == "retry":
+                    _, error = event_details(payload)
+                    response_headers.event_retry_after = event_delay(error)
+                    return "retry", 200, response_headers, bytes(buffered), None, info
         reason = watch.reason or ("upstream idle timeout" if isinstance(exc, TimeoutError) else "transport interrupted")
         status = 504 if reason in ("deadline", "upstream idle timeout") or time.monotonic() >= commit_by else 502
         return "passthrough", status, {"Content-Type": "text/plain"}, b"relay: upstream interrupted; request not replayed\n", None, reason
@@ -488,6 +676,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send_simple(426, {"Content-Type": "text/plain"},
                               b"relay: WebSocket unavailable; use HTTP/SSE\n")
             return
+        if self.command == "POST" and parsed.path == "/__codex_overload_reload":
+            q = parse_qs(parsed.query)
+            nonce = q.get("nonce", [""])[0]
+            sig = q.get("sig", [""])[0]
+            if ARGS.identity_key and len(nonce) == 64:
+                expected = hmac.new(ARGS.identity_key, (nonce + ":reload").encode("ascii"), hashlib.sha256).hexdigest()
+                if hmac.compare_digest(sig, expected):
+                    self._send_simple(200, {"Content-Type": "text/plain"}, b"reloading\n")
+                    threading.Timer(0.1, lambda: os._exit(0)).start()
+                    return
+            self._send_simple(403, {"Content-Type": "text/plain"}, b"forbidden\n")
+            return
         if self.command == "GET" and parsed.path == "/__codex_overload_health":
             nonce = parse_qs(parsed.query).get("nonce", [""])[0]
             if ARGS.identity_key and len(nonce) == 64 and all(c in "0123456789abcdef" for c in nonce):
@@ -525,31 +725,45 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_simple(504, {"Content-Type": "text/plain"}, b"relay: retry deadline reached\n")
                 return
             attempt_no += 1
+            buffering = bool(getattr(ARGS, "buffer_response", False))
+            commit_window = (getattr(ARGS, "buffer_timeout", ARGS.commit_deadline)
+                             if buffering else ARGS.commit_deadline)
             mode, status, resp_headers, prelude, conn, resp = attempt(
                 upstream_path, headers, body, ARGS.timeout,
-                min(deadline, time.monotonic() + ARGS.commit_deadline), self._client_gone,
+                min(deadline, time.monotonic() + commit_window), self._client_gone,
                 stream_idle_timeout=getattr(ARGS, "stream_idle_timeout", None),
+                buffer_response=buffering,
             )
             if mode == "stream":
                 if getattr(conn, "_relay_prelude_cap_hit", False):
                     log(f"[{cport}] prelude_cap_hit limit={len(prelude)}B; committing without replay")
                 if getattr(conn, "_relay_prelude_cap_hit", False):
                     log(f"[{cport}] prelude_cap_hit limit={len(prelude)}B; committing without replay")
+                if getattr(conn, "_relay_buffer_cap_hit", False):
+                    log(f"[{cport}] buffer_cap_hit limit={len(prelude)}B; committing without replay")
+                if getattr(conn, "_relay_buffer_timeout_hit", False):
+                    log(f"[{cport}] buffer_timeout={commit_window:g}s; committing without replay")
                 log(f"[{cport}] attempt {attempt_no}: ok, streaming")
                 self._stream_back(resp_headers, prelude, conn, resp)
+                return
+            if mode == "buffered":
+                log(f"[{cport}] attempt {attempt_no}: ok, buffered ({len(prelude)}B)")
+                self._deliver_buffered(status, resp_headers, prelude)
                 return
             if mode == "passthrough":
                 log(f"[{cport}] attempt {attempt_no}: upstream {status}, passthrough ({resp})")
                 self._send_simple(status, resp_headers, prelude)
                 return
             last = (status, resp_headers, prelude)
-            log(f"[{cport}] attempt {attempt_no}: retryable ({resp}) retry_after={retry_after(resp_headers):g}s")
+            raw_ra = retry_after(resp_headers)
+            eff_ra = (0.0 if raw_ra > ARGS.backoff_max else raw_ra) if status == 200 else raw_ra
+            log(f"[{cport}] attempt {attempt_no}: retryable ({resp}) retry_after={eff_ra:g}s" + (f" (ignored_hint={raw_ra:g}s)" if raw_ra != eff_ra else ""))
             if attempt_no >= ARGS.max_attempts or time.monotonic() >= deadline:
                 log(f"[{cport}] giving up after {attempt_no} attempts")
                 self._retry_failure(*last)
                 return
             delay = min(ARGS.backoff_max, ARGS.backoff_base * (1.6 ** (attempt_no - 1)))
-            delay = max(delay * random.uniform(0.7, 1.3), retry_after(resp_headers))
+            delay = max(delay * random.uniform(0.7, 1.3), eff_ra)
             end = min(deadline, time.monotonic() + delay)
             while time.monotonic() < end:
                 if self._client_gone():
@@ -598,8 +812,9 @@ class Handler(BaseHTTPRequestHandler):
         parser = SSEFrames(max_bytes=262144)
         error_code = "none"
         retry_delay = 0.0
-        inspect_sse = (any(k.lower() == "content-type" and "text/event-stream" in v.lower()
-                           for k, v in resp_headers.items())
+        has_ctype = any(k.lower() == "content-type" for k, _ in resp_headers.items())
+        inspect_sse = ((not has_ctype or any(k.lower() == "content-type" and "text/event-stream" in v.lower()
+                                             for k, v in resp_headers.items()))
                        and not any(k.lower() == "content-encoding" and v.lower() not in ("", "identity")
                                    for k, v in resp_headers.items()))
 
@@ -654,6 +869,37 @@ class Handler(BaseHTTPRequestHandler):
                 resp.close()
             conn.close()
 
+    def _deliver_buffered(self, status, resp_headers, data):
+        started = time.monotonic()
+        terminal = "none"
+        error_code = "none"
+        retry_delay = 0.0
+        parser = SSEFrames(max_bytes=262144)
+        has_ctype = any(k.lower() == "content-type" for k, _ in resp_headers.items())
+        inspect_sse = ((not has_ctype or any(k.lower() == "content-type" and "text/event-stream" in v.lower()
+                                             for k, v in resp_headers.items()))
+                       and not any(k.lower() == "content-encoding" and v.lower() not in ("", "identity")
+                                   for k, v in resp_headers.items()))
+        if inspect_sse:
+            for payload in parser.feed(data + b"\n\n"):
+                kind, error = event_details(payload)
+                if kind in ("response.completed", "response.failed", "response.incomplete",
+                            "response.error", "error"):
+                    terminal = kind
+                    code = error.get("code")
+                    error_code = ("none" if kind == "response.completed" else
+                                  code if isinstance(code, str) and code in OVERLOAD_CODES else "other")
+                    retry_delay = event_delay(error)
+        out_headers = dict(resp_headers)
+        if not has_ctype:
+            out_headers["Content-Type"] = "text/event-stream"
+        out_headers["Cache-Control"] = "no-cache"
+        self._send_simple(status, out_headers, data)
+        cport = getattr(self, "client_address", (None, "?"))[1]
+        log(f"[{cport}] stream ended: eof; terminal={terminal}; "
+            f"forwarded={len(data)}B; elapsed={time.monotonic() - started:.1f}s; "
+            f"code={error_code}; retry_after={retry_delay:g}s; skipped_events={parser.skipped}; not replayed")
+
     def _send_simple(self, status, headers, data):
         self.send_response(status)
         for k, v in headers.items():
@@ -701,24 +947,37 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--upstream", default="chatgpt.com/backend-api/codex")
-    p.add_argument("--proxy", default="", help="e.g. http://127.0.0.1:7897")
+    p.add_argument("--proxy", default="auto",
+                   help="upstream HTTP proxy, 'auto' to track OS system proxy (default), or 'none' for direct")
     p.add_argument("--max-attempts", type=int, default=30)
     p.add_argument("--total-budget", type=float, default=300.0)
     p.add_argument("--backoff-base", type=float, default=1.0)
     p.add_argument("--backoff-max", type=float, default=8.0)
     p.add_argument("--commit-deadline", type=float, default=120.0,
                    help="max seconds to hold the stream head while deciding to retry")
-    p.add_argument("--prelude-limit", type=int, default=1048576,
-                   help="maximum buffered SSE head in bytes before conservative commit (default: 1 MiB)")
+    p.add_argument("--buffer-response", action="store_true",
+                   help="buffer a complete SSE response before forwarding so late overloads can be retried")
+    p.add_argument("--buffer-timeout", type=positive_seconds, default=120.0,
+                   help="in --buffer-response mode, start forwarding after this many seconds (default: 120)")
+    p.add_argument("--buffer-limit", type=int, default=64 * 1024 * 1024,
+                   help="maximum SSE response bytes held in --buffer-response mode (default: 64 MiB)")
+    p.add_argument("--prelude-limit", type=int, default=4194304,
+                   help="maximum buffered SSE head in bytes before conservative commit (default: 4 MiB)")
     p.add_argument("--timeout", type=float, default=600.0)
     p.add_argument("--stream-idle-timeout", type=positive_seconds, default=None,
                    help="max seconds without upstream bytes in an SSE response (default: --timeout); "
                         "closes stalled streams without replaying the POST")
     p.add_argument("--log", default="")
     p.add_argument("--identity-file", default="", help="local key for installer readiness verification")
+    p.add_argument("--codex-config", default="",
+                   help="explicit config.toml path for the embedded config guard (default: $CODEX_HOME or ~/.codex)")
+    p.add_argument("--no-config-guard", action="store_true",
+                   help="disable automatic config.toml restoration when external account switchers strip openai_base_url")
     ARGS = p.parse_args()
     if not 1 <= ARGS.prelude_limit <= 16 * 1024 * 1024:
         p.error("--prelude-limit must be 1..16777216 bytes")
+    if not 1 <= ARGS.buffer_limit <= 256 * 1024 * 1024:
+        p.error("--buffer-limit must be 1..268435456 bytes")
     ARGS.identity_key = b""
     with open(__file__, "rb") as f:
         ARGS.relay_digest = hashlib.sha256(f.read()).hexdigest()
@@ -736,13 +995,58 @@ def main():
     ARGS.upstream_scheme, ARGS.upstream_host, ARGS.upstream_port, ARGS.upstream_prefix = (
         parse_upstream(ARGS.upstream)
     )
-    if ARGS.proxy:
-        host, _, port = ARGS.proxy.replace("http://", "").partition(":")
-        ARGS.proxy = (host, int(port or 80))
+    raw_proxy = (ARGS.proxy or "").strip()
+    if raw_proxy.lower() in ("none", "direct", "off"):
+        ARGS.proxy = "none"
+        proxy_desc = "direct (proxy disabled)"
+    elif raw_proxy.lower() in ("", "auto"):
+        ARGS.proxy = "auto"
+        cur_sys = detect_system_proxy()
+        proxy_desc = f"auto (system={cur_sys})"
+    else:
+        parsed_p = parse_proxy_addr(raw_proxy)
+        if not parsed_p:
+            p.error(f"invalid --proxy value: {raw_proxy}")
+        ARGS.proxy = parsed_p
+        proxy_desc = f"{parsed_p} (with system-proxy fallback)"
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
-    log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")
+    response_desc = (f"buffered/{ARGS.buffer_timeout:g}s/{ARGS.buffer_limit}B"
+                     if ARGS.buffer_response else "streaming")
+    log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} "
+        f"via {proxy_desc}; response={response_desc}")
     srv.daemon_threads = True
+    if not ARGS.no_config_guard:
+        scripts_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+        if os.path.isfile(os.path.join(scripts_dir, "guard_config.py")):
+            def _embedded_guard():
+                try:
+                    if scripts_dir not in sys.path:
+                        sys.path.insert(0, scripts_dir)
+                    import configure_codex as _cc
+                    import guard_config as _gc
+                    from pathlib import Path as _Path
+                    cfg_p = (_Path(ARGS.codex_config).resolve()
+                             if getattr(ARGS, "codex_config", "")
+                             else _cc.default_path().resolve())
+                    log_p = _Path(ARGS.log).resolve() if ARGS.log else None
+                    last_ns = -1
+                    while True:
+                        time.sleep(0.4)
+                        try:
+                            st_ns = cfg_p.stat().st_mtime_ns
+                        except OSError:
+                            continue
+                        if st_ns != last_ns:
+                            time.sleep(0.2)
+                            _gc.check_and_restore(cfg_p, log_p, require_listener=False)
+                            try:
+                                last_ns = cfg_p.stat().st_mtime_ns
+                            except OSError:
+                                pass
+                except Exception:
+                    pass
+            threading.Thread(target=_embedded_guard, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

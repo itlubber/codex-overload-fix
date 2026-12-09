@@ -601,7 +601,15 @@ def apply(action, path, port=DEFAULT_PORT):
             return
         if state and state.get('version') == 2:
             root, url, _ = native_entries(text)
-            if piece(text, url) != state['installed_url']:
+            actual_url = piece(text, url)
+            actual_root = piece(text, root)
+            stripped_by_switcher = (
+                actual_url is None
+                and state.get('original_url') is None
+                and actual_root is not None
+                and actual_root.strip() == 'model_provider = "openai"'
+            )
+            if actual_url != state['installed_url'] and not stripped_by_switcher:
                 raise ValueError('Managed openai_base_url changed; reconcile it before continuing')
             if action == 'remove':
                 selected = piece(text, root)

@@ -19,14 +19,16 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --state-dir) [ $# -ge 2 ] || die "--state-dir needs a value"; STATE_DIR="$2"; shift 2 ;;
         --purge)     PURGE=1; shift ;;
         --no-config) NO_CONFIG=1; shift ;;
         -h|--help)
             cat <<'EOF'
-usage: uninstall-linux.sh [--purge] [--no-config]
+usage: uninstall-linux.sh [--state-dir DIR] [--purge] [--no-config]
 
-  --purge       also delete the log and the state directory
-  --no-config   leave config.toml alone; only stop and remove the relay
+  --state-dir DIR   custom state directory passed at install time
+  --purge           also delete the log and the state directory
+  --no-config       leave config.toml alone; only stop and remove the relay
 EOF
             exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -41,9 +43,13 @@ done
 if [ "$NO_CONFIG" -eq 0 ]; then
     ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
     CONFIG_PY="$ROOT/scripts/configure_codex.py"
+    GUARD_PY="$ROOT/scripts/guard_config.py"
     PYTHON_PATH="$(command -v python3 || true)"
     if [ -n "$PYTHON_PATH" ] && [ -f "$CONFIG_PY" ]; then
         say "Restoring config.toml..."
+        if [ -f "$GUARD_PY" ]; then
+            "$PYTHON_PATH" "$GUARD_PY" --state-dir "$STATE_DIR" --reconcile-once >/dev/null 2>&1 || true
+        fi
         if ! "$PYTHON_PATH" "$CONFIG_PY" remove; then
             printf '\nconfig.toml was not restored, so the relay is still running.\n' >&2
             printf 'Codex is still pointed at it; stopping the relay now would break Codex.\n' >&2

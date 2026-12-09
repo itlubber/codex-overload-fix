@@ -66,7 +66,23 @@
 
 ## 快速开始
 
-选择你的操作系统，展开安装步骤。已安装的用户也可以查看下方的卸载与升级说明。
+**跨平台统一一键安装（Windows / macOS / Linux 通用，仅需 Python 3.9+ 标准库）：**
+
+```bash
+git clone https://github.com/itlubber/codex-overload-fix.git
+cd codex-overload-fix
+python3 install.py          # Windows 也可直接运行: python install.py
+```
+
+`install.py`（以及下方各系统原生安装脚本）会自动完成：
+- **系统代理动态识别与实时跟随**（默认 `--proxy auto`，自动识别 Windows 注册表代理、macOS 系统代理、Linux 环境变量 / `/etc/environment` / GNOME 桌面代理；运行期间换代理端口或切直连也会在 3 秒内自动跟随，强制直连可传 `--no-proxy`）。
+- **端口冲突自动避让**：未指定 `--port` 时，若 `8787` 被占用会自动在 `8787..8799` 中选择空闲端口。
+- **整段 SSE 缓冲与快速重试**：默认开启 `--buffer-response`（上限 120 秒 / 64 MiB），确认整段回复无过载后再一次性放行给 Codex（彻底拦截首包及输出中途的 `Selected model is at capacity` 过载并快速指数退避重试；超时/超长自动无缝切回流式转发）。
+- **Cockpit Tools / CC Switch 切号自愈守护**：外部账号切换工具重置 `config.toml` 抹掉 `openai_base_url` 后，0.5 秒内自动无感补回。
+
+任意系统一键卸载还原：`python3 uninstall.py`（或 `python uninstall.py`）。
+
+也可以按下方展开对应操作系统的原生脚本安装说明：
 
 <details>
 <summary><strong>Windows 安装说明</strong></summary>
@@ -74,7 +90,7 @@
 ### Windows
 
 ```powershell
-git clone https://github.com/NewBeeM4n/codex-overload-fix.git
+git clone https://github.com/itlubber/codex-overload-fix.git
 cd codex-overload-fix
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
@@ -100,7 +116,7 @@ Windows 启动器和日志现在放在 `%USERPROFILE%\.codex-overload-fix`，避
 ### macOS
 
 ```bash
-git clone https://github.com/NewBeeM4n/codex-overload-fix.git
+git clone https://github.com/itlubber/codex-overload-fix.git
 cd codex-overload-fix
 bash scripts/install-mac.sh
 ```
@@ -128,7 +144,7 @@ bash scripts/uninstall-mac.sh                  # 卸载，加 --purge 连日志�
 ### Linux
 
 ```bash
-git clone https://github.com/NewBeeM4n/codex-overload-fix.git
+git clone https://github.com/itlubber/codex-overload-fix.git
 cd codex-overload-fix
 bash scripts/install-linux.sh
 ```

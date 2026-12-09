@@ -30,6 +30,8 @@ param(
     [int]$Port = 8787,
     [string]$Proxy = "",
     [string]$StateDir = "",
+    [switch]$NoProxy,
+    [switch]$NoConfigGuard,
     [switch]$NoAutostart,
     [switch]$NoConfig
 )
@@ -48,6 +50,7 @@ Write-Host "-----------------------------" -ForegroundColor DarkGray
 $root      = Split-Path -Parent $PSScriptRoot
 $relayPy   = Join-Path $root 'relay\relay.py'
 $configPy  = Join-Path $root 'scripts\configure_codex.py'
+$guardPy   = Join-Path $root 'scripts\guard_config.py'
 $identityPy = Join-Path $root 'relay\identity.py'
 # A profile-root directory is visible to ordinary logon processes even when
 # the installer runs in a package which virtualizes LocalAppData writes.
@@ -106,15 +109,15 @@ foreach ($candidate in @('py -3', 'python', 'python3')) {
 if (-not $python) {
     throw 'No usable Python 3.9+ found. Install from https://python.org and re-run.'
 }
+$pythonw = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
+if (-not (Test-Path $pythonw)) { $pythonw = $python }
 
 # ---------------------------------------------------------------- config check
-# Runs before a single file is written. configure_codex.py refuses anything it
-# does not fully understand - a provider table nested under a header, a
-# hand-edited relay table, a file it cannot parse - and if it refuses, nothing
-# should have been installed. A relay running with Codex still pointed at the
-# old route is worse than no install at all: it looks like it worked.
+# Runs before a single file is written to $stateDir so refusing a broken TOML
+# leaves zero files behind.
 if (-not $NoConfig) {
     Write-Step 'Checking config.toml...'
+    if (Test-Path $guardPy) { & $python $guardPy --state-dir $stateDir --reconcile-once 2>$null }
     & $python $configPy check --port $Port
     if ($LASTEXITCODE -ne 0) {
         throw "config.toml was not changed (see above). Fix that, or run this script with -NoConfig to install the relay only."
@@ -129,12 +132,37 @@ if ($packageStatus -notin @(0, 1)) { throw 'Cannot determine package identity; c
 $isPackaged = ($packageStatus -eq 0)
 & $python $identityPy init --identity-file $identityFile
 if ($LASTEXITCODE -ne 0) { throw 'Could not create relay identity; config.toml was not changed.' }
-# Reject an unrelated or older listener before writing launchers/autostart.
-& $python $identityPy occupied --identity-file $identityFile --port $Port
-if ($LASTEXITCODE -eq 0) {
-    & $python $identityPy check --identity-file $identityFile --port $Port
-    if ($LASTEXITCODE -ne 0) {
-        throw "Port $Port is occupied by an unverified or older relay. Stop it or choose another port; config.toml was not changed."
+
+# Auto-select an available port in 8787..8799 when -Port was not explicitly specified.
+$explicitPort = $PSBoundParameters.ContainsKey('Port')
+if (-not $explicitPort) {
+    $selectedPort = $null
+    foreach ($candidatePort in 8787..8799) {
+        & $python $identityPy occupied --identity-file $identityFile --port $candidatePort
+        if ($LASTEXITCODE -ne 0) {
+            $selectedPort = $candidatePort
+            break
+        }
+        & $python $identityPy check --identity-file $identityFile --port $candidatePort
+        if ($LASTEXITCODE -eq 0) {
+            $selectedPort = $candidatePort
+            break
+        }
+    }
+    if (-not $selectedPort) {
+        throw "Ports 8787..8799 are all occupied by other processes. Pass -Port <free_port> explicitly."
+    }
+    if ($selectedPort -ne $Port) {
+        Write-Ok "port $Port occupied; auto-selected free port $selectedPort"
+        $Port = $selectedPort
+    }
+} else {
+    & $python $identityPy occupied --identity-file $identityFile --port $Port
+    if ($LASTEXITCODE -eq 0) {
+        & $python $identityPy check --identity-file $identityFile --port $Port
+        if ($LASTEXITCODE -ne 0) {
+            throw "Port $Port is occupied by an unverified or older relay. Stop it or omit -Port to auto-select a free port; config.toml was not changed."
+        }
     }
 }
 
@@ -147,13 +175,38 @@ $argList = @(
     '--backoff-base 1',
     '--backoff-max 8',
     '--total-budget 300',
-    '--commit-deadline 120'
+    '--commit-deadline 120',
+    '--buffer-response',
+    '--buffer-timeout 120',
+    '--buffer-limit 67108864'
 )
-if ($Proxy) { $argList += "--proxy $Proxy" }
+if ($NoProxy) {
+    $argList += '--proxy none'
+    Write-Ok 'proxy: disabled (-NoProxy)'
+} elseif ($Proxy) {
+    $argList += "--proxy $Proxy"
+    Write-Ok "proxy: $Proxy (with system-proxy fallback)"
+} else {
+    $argList += '--proxy auto'
+    $detectedProxy = (& $python -c "import urllib.request,json;p=urllib.request.getproxies();print(json.dumps(p.get('https') or p.get('http') or ''))" 2>$null | Select-Object -First 1)
+    if ($detectedProxy) { $detectedProxy = ($detectedProxy.Trim() | ConvertFrom-Json) }
+    if ($detectedProxy) {
+        Write-Ok "proxy: auto (detected system proxy $detectedProxy)"
+    } else {
+        Write-Ok 'proxy: auto (currently direct; will track system proxy dynamically)'
+    }
+}
+if ($env:CODEX_HOME) {
+    $configPath = Join-Path $env:CODEX_HOME 'config.toml'
+} else {
+    $configPath = Join-Path $env:USERPROFILE '.codex\config.toml'
+}
 $innerCmd = '"' + $python + '" "' + $relayPy + '" ' + ($argList -join ' ')
+$guardCmd = '"' + $pythonw + '" "' + $guardPy + '" --state-dir "' + $stateDir + '" --config "' + $configPath + '"'
 
 # VBS strings escape a double quote by doubling it.
 $vbsCmd = $innerCmd.Replace('"', '""')
+$vbsGuardCmd = $guardCmd.Replace('"', '""')
 
 # ---------------------------------------------------------------- launcher
 $startContent = @"
@@ -166,6 +219,7 @@ Write-Ok "launcher  $startVbs"
 
 # ---------------------------------------------------------------- watchdog
 $checkCmd = "cmd /c netstat -ano | findstr ""LISTENING"" | findstr "":$Port "" >nul 2>&1"
+$guardVbsLine = if (-not $NoConfig -and -not $NoConfigGuard -and (Test-Path $guardPy)) { "  sh.Run ""$vbsGuardCmd"", 0, False`r`n" } else { "" }
 $watchContent = @"
 ' Codex Overload Fix - watchdog. Generated by install.ps1, do not edit.
 ' Runs forever with no window (wscript.exe is a GUI-subsystem host).
@@ -174,7 +228,7 @@ check = "$($checkCmd.Replace('"','""'))"
 cmd   = "$vbsCmd"
 
 Do
-  rc = sh.Run(check, 0, True)
+$($guardVbsLine)  rc = sh.Run(check, 0, True)
   If rc <> 0 Then
     sh.Run cmd, 0, True
     WScript.Sleep 3000
@@ -251,12 +305,6 @@ if (-not $listening) {
 Write-Ok "verified relay listening on 127.0.0.1:$Port"
 
 # ---------------------------------------------------------------- config
-# CODEX_HOME is what Codex itself honours; fall back to the default location.
-if ($env:CODEX_HOME) {
-    $configPath = Join-Path $env:CODEX_HOME 'config.toml'
-} else {
-    $configPath = Join-Path $env:USERPROFILE '.codex\config.toml'
-}
 $manual = [bool]$NoConfig
 Write-Host ""
 if (-not $manual) {
@@ -265,6 +313,15 @@ if (-not $manual) {
     if ($LASTEXITCODE -ne 0) {
         Write-Warn2 'could not edit config.toml automatically; add the block below by hand'
         $manual = $true
+    } elseif (-not $NoConfigGuard -and (Test-Path $guardPy)) {
+        try {
+            Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine = $guardCmd
+            } -ErrorAction Stop | Out-Null
+        } catch {
+            Start-Process -FilePath $pythonw -ArgumentList ('"' + $guardPy + '" --state-dir "' + $stateDir + '" --config "' + $configPath + '"')
+        }
+        Write-Ok 'config guard active (auto-restores endpoint on Cockpit / switcher account changes)'
     }
 }
 

@@ -66,7 +66,23 @@ One evening of real use, measured:
 
 ## Quick start
 
-Choose your operating system to expand the installation steps. Configuration, removal and upgrade notes are available below.
+**Universal one-command install (Windows, macOS, and Linux — Python 3.9+ stdlib only):**
+
+```bash
+git clone https://github.com/itlubber/codex-overload-fix.git
+cd codex-overload-fix
+python3 install.py          # Windows can also run: python install.py
+```
+
+`install.py` (and each native installer below) automatically:
+- **Detects & dynamically tracks your OS/env HTTP proxy** (`--proxy auto` by default across Windows Registry, macOS `scutil`, Linux env / `/etc/environment` / GNOME `gsettings`; pass `--no-proxy` for forced direct).
+- **Auto-picks a free loopback port (`8787..8799`)** if `8787` is occupied.
+- **Buffers full SSE responses (up to 120s / 64 MiB)** before committing so both early and mid-stream `Selected model is at capacity` overloads are transparently retried with fast exponential backoff.
+- **Auto-heals `config.toml`** within ~0.5s if external account switchers (such as Cockpit Tools or CC Switch) strip `openai_base_url` when switching accounts.
+
+To uninstall on any OS: `python3 uninstall.py` (or `python uninstall.py`).
+
+Choose your operating system below to expand the native platform commands. Configuration, removal and upgrade notes are available below.
 
 <details>
 <summary><strong>Windows installation</strong></summary>
@@ -74,7 +90,7 @@ Choose your operating system to expand the installation steps. Configuration, re
 ### Windows
 
 ```powershell
-git clone https://github.com/NewBeeM4n/codex-overload-fix.git
+git clone https://github.com/itlubber/codex-overload-fix.git
 cd codex-overload-fix
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
@@ -100,7 +116,7 @@ The Windows launchers and logs now live in `%USERPROFILE%\.codex-overload-fix`, 
 ### macOS
 
 ```bash
-git clone https://github.com/NewBeeM4n/codex-overload-fix.git
+git clone https://github.com/itlubber/codex-overload-fix.git
 cd codex-overload-fix
 bash scripts/install-mac.sh
 ```
@@ -128,7 +144,7 @@ bash scripts/uninstall-mac.sh                  # undo, add --purge to delete the
 ### Linux
 
 ```bash
-git clone https://github.com/NewBeeM4n/codex-overload-fix.git
+git clone https://github.com/itlubber/codex-overload-fix.git
 cd codex-overload-fix
 bash scripts/install-linux.sh
 ```
@@ -310,6 +326,8 @@ What it *cannot* fix: a genuinely exhausted quota, an expired login, or a broken
 ---
 
 Normal JSON and compressed responses are passed through without SSE retries. Tool, reasoning, image and unknown output events commit the stream conservatively. Cancellation and the pre-output deadline interrupt blocked reads; Retry-After waits remain within the retry budget. A connection failure after sending a request has an uncertain outcome and is surfaced without automatically replaying that POST.
+
+The installers enable whole-response buffering for SSE turns. `--buffer-response` holds up to 64 MiB for 120 seconds, checks every received event for an overload, and retries the POST before sending any bytes to Codex. A response that reaches the timeout or size cap starts streaming with the bytes already held, and later errors are passed through. Manual launches can use `--buffer-response --buffer-timeout 120 --buffer-limit 67108864` when late overloads are a concern. Buffering delays visible output until the response finishes or reaches the handoff limit.
 
 For turns that appear to run silently for about 300 seconds without an explicit overload error ([#7](https://github.com/NewBeeM4n/codex-overload-fix/issues/7)), see [stalled-stream diagnostics](docs/stalled-streams.md). Manual launches can opt into `--stream-idle-timeout 60`; the default wait is unchanged. Shorter waits may interrupt legitimate silent reasoning. Stream-end logs distinguish idle timeout, EOF and transport failure and record whether a terminal SSE event was observed; ambiguous POSTs are never replayed.
 

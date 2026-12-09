@@ -68,8 +68,10 @@ if (-not $NoConfig) {
         if ($path -and (Test-Path $path) -and ($path -notmatch 'WindowsApps')) { $python = $path; break }
     }
 
+    $guardPy = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\guard_config.py'
     if ($python -and (Test-Path $configPy)) {
         Write-Step 'Restoring config.toml...'
+        if (Test-Path $guardPy) { & $python $guardPy --state-dir $stateDir --reconcile-once 2>$null }
         & $python $configPy remove
         if ($LASTEXITCODE -ne 0) {
             Write-Host ""
@@ -99,8 +101,8 @@ Get-CimInstance Win32_Process -Filter "Name = 'wscript.exe'" -ErrorAction Silent
         $killed++
     }
 
-Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $line = $_.CommandLine; $line -and $line -like '*relay.py*' -and @($stateDirs | Where-Object { $line.IndexOf((Join-Path $_ 'relay.log'), [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0 } |
+Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $line = $_.CommandLine; $line -and ($line -like '*relay.py*' -or $line -like '*guard_config.py*') -and @($stateDirs | Where-Object { $line.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0 } |
     ForEach-Object {
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
         $killed++
