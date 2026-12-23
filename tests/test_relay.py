@@ -39,7 +39,7 @@ class MockUpstream(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.request_body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         type(self).calls += 1
         status, content_type, payload = type(self).queued.pop(0)
         if callable(payload):
@@ -197,6 +197,57 @@ class RelayTests(unittest.TestCase):
         MockUpstream.queued = [(200, 'text/event-stream', delayed_stream)]
         status, _, body = self.request()
         self.assertEqual((status, body, MockUpstream.calls), (200, payload, 1))
+
+    def check_chunked_handoff(self, before, after, expected):
+        relay.ARGS.buffer_response = True
+        relay.ARGS.buffer_timeout = 0.25
+        relay.ARGS.max_attempts = 3
+        request = b'{"model":"test-model","reasoning":{"effort":"high"},"stream":true}'
+        received = []
+        release = threading.Event()
+        head = event({'type': 'response.created', 'response': {'output': []}})
+
+        def slow_stream(handler):
+            received.append((handler.path, handler.request_body))
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'text/event-stream')
+            handler.send_header('Transfer-Encoding', 'chunked')
+            handler.end_headers()
+            handler.wfile.write(b'%x\r\n' % len(head) + head + b'\r\n' + before)
+            if release.wait(3):
+                handler.wfile.write(after)
+
+        MockUpstream.queued = [(200, 'text/event-stream', slow_stream)] * 3
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)
+        with contextlib.closing(conn):
+            conn.request('POST', '/responses', request)
+            try:
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(len(head)), head)
+            finally:
+                release.set()
+            self.assertEqual(resp.read(), expected)
+        self.assertEqual(received, [('/responses', request)])
+
+    def test_buffer_timeout_preserves_chunked_compaction_stream(self):
+        tail = event({'type': 'response.output_item.done',
+                      'item': {'type': 'compaction', 'encrypted_content': 'opaque'}})
+        tail += event({'type': 'response.completed'})
+        wire = b'%x\r\n' % len(tail) + tail + b'\r\n0\r\n\r\n'
+
+        # Pause after a chunk or partway through the next size line. The
+        # client must see the prefix before the upstream sends the rest.
+        for split in (0, 1):
+            with self.subTest(split=split):
+                self.check_chunked_handoff(wire[:split], wire[split:], tail)
+
+    def test_buffer_timeout_forwards_late_overload_without_replay(self):
+        error = event({'type': 'error', 'error': {'code': 'server_is_overloaded'}})
+        self.check_chunked_handoff(b'', b'%x\r\n' % len(error) + error + b'\r\n0\r\n\r\n', error)
+
+    def test_buffer_timeout_then_invalid_chunk_has_no_second_response(self):
+        self.check_chunked_handoff(b'', b'broken\r\n', b'')
 
     def test_large_lifecycle_echo_can_retry_before_output(self):
         setup = event({'type': 'response.created', 'response': {'output': [], 'tools': 'x' * 817000}})
@@ -383,7 +434,7 @@ class RelayTests(unittest.TestCase):
         self.assertNotIn('SYNTHETIC_PRIVATE_CONTENT', output.getvalue())
 
     def test_committed_stream_does_not_drop_text_or_retry(self):
-        class Handler:
+        class Handler(relay.Handler):
             def __init__(self): self.wfile = io.BytesIO()
             def send_response(self, *args): pass
             def send_header(self, *args): pass

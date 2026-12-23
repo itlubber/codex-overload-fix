@@ -130,10 +130,6 @@ class ResponseHeaders(dict):
     event_retry_after = 0.0
 
 
-class BufferTimeout(OSError):
-    """The whole-response buffer reached its handoff deadline."""
-
-
 def retry_after(headers):
     normalized = {str(k).lower(): v for k, v in headers.items()}
     delays = [getattr(headers, "event_retry_after", 0.0)]
@@ -183,9 +179,12 @@ class InterruptibleReader(io.RawIOBase):
         while True:
             if self.watch.reason:
                 raise OSError(self.watch.reason)
-            if self.watch.release_requested:
-                raise BufferTimeout("response buffer deadline")
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if self.watch.release_buffer is not None and now >= self.watch.deadline:
+                # Stay inside the same HTTPResponse.read1(). Unwinding here
+                # can discard a partially consumed chunk delimiter or size.
+                self.watch.release_buffer()
+            if now >= deadline:
                 raise TimeoutError('upstream idle timeout')
             try:
                 return self.sock.recv_into(buffer)
@@ -215,8 +214,7 @@ class ConnectionWatch:
         self.conn, self.cancelled, self.deadline = conn, cancelled, deadline
         self.sock = None
         self.committed = False
-        self.release_requested = False
-        self.release_on_deadline = False
+        self.release_buffer = None
         self.stream_idle_timeout = None
         self.reason = None
         self.lock = threading.Lock()
@@ -229,11 +227,8 @@ class ConnectionWatch:
             with self.lock:
                 if self.cancelled():
                     self.reason = "client closed"
-                elif not self.committed and time.monotonic() >= self.deadline:
-                    if self.release_on_deadline:
-                        self.release_requested = True
-                    else:
-                        self.reason = "deadline"
+                elif not self.committed and self.release_buffer is None and time.monotonic() >= self.deadline:
+                    self.reason = "deadline"
                 if not self.reason:
                     continue
                 sock = self.sock or self.conn.sock
@@ -247,11 +242,12 @@ class ConnectionWatch:
             if self.reason:
                 raise OSError(self.reason)
             self.committed = True
-            self.release_requested = False
+            self.release_buffer = None
 
     def close(self):
         self.done.set()
         self.thread.join(timeout=0.2)
+        self.release_buffer = None
 
 
 LOG_LOCK = threading.Lock()
@@ -453,7 +449,7 @@ def classify_event(payload):
 
 
 def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
-            stream_idle_timeout=None, buffer_response=False):
+            stream_idle_timeout=None, buffer_response=False, on_buffer_timeout=None):
     """Preserve response bytes; retry explicit refusals or pre-send connect errors."""
     conn = upstream_connection(min(timeout, max(0.05, commit_by - time.monotonic())))
     watch = ConnectionWatch(conn, cancelled, commit_by)
@@ -490,9 +486,14 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
             return "stream", 200, response_headers, b"", conn, resp
         watch.stream_idle_timeout = stream_idle_timeout
         if buffer_response:
-            # Hold the complete SSE response until EOF so a late overload event
-            # can still discard this attempt and replay the request safely.
-            watch.release_on_deadline = True
+            # The reader can flush while waiting for a chunk header, without
+            # interrupting the HTTP decoder or writing from a second thread.
+            def release_buffer():
+                watch.commit()
+                on_buffer_timeout(response_headers, buffered)
+
+            if on_buffer_timeout is not None:
+                watch.release_buffer = release_buffer
             buffer_limit = getattr(ARGS, "buffer_limit", 64 * 1024 * 1024)
             parser = SSEFrames(max_bytes=buffer_limit)
             while True:
@@ -503,6 +504,12 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
                     retained = True
                     return "stream", 200, response_headers, bytes(buffered), conn, resp
                 chunk = resp.read1(min(65536, buffer_limit - len(buffered)))
+                if watch.committed:
+                    # The prefix was sent during read1. Never classify or
+                    # replay bytes arriving after this point.
+                    conn._relay_watch = watch
+                    retained = True
+                    return "stream", 200, response_headers, chunk, conn, resp
                 if not chunk:
                     if not buffered:
                         return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: upstream ended before output\n", None, "early EOF"
@@ -565,16 +572,12 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
                 conn._relay_watch = watch
                 retained = True
                 return "stream", 200, response_headers, bytes(prelude), conn, resp
-    except BufferTimeout:
-        if resp is not None and buffer_response and not watch.reason:
-            watch.commit()
-            conn._relay_buffer_timeout_hit = True
-            conn._relay_watch = watch
-            retained = True
-            return "stream", 200, response_headers, bytes(buffered), conn, resp
-        reason = watch.reason or "response buffer deadline"
-        return "passthrough", 504, {"Content-Type": "text/plain"}, b"relay: upstream interrupted; request not replayed\n", None, reason
     except (OSError, ValueError, http.client.HTTPException) as exc:
+        reason = watch.reason or ("upstream idle timeout" if isinstance(exc, TimeoutError) else "transport interrupted")
+        if watch.committed:
+            # A failed write or the first read after release cannot start a
+            # second HTTP response, even if the prefix looks retryable.
+            return "closed", 200, {}, b"", None, reason
         if parser is not None and not watch.reason:
             for payload in parser.feed(b"\n\n"):
                 if not payload:
@@ -584,7 +587,6 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
                     _, error = event_details(payload)
                     response_headers.event_retry_after = event_delay(error)
                     return "retry", 200, response_headers, bytes(buffered), None, info
-        reason = watch.reason or ("upstream idle timeout" if isinstance(exc, TimeoutError) else "transport interrupted")
         status = 504 if reason in ("deadline", "upstream idle timeout") or time.monotonic() >= commit_by else 502
         return "passthrough", status, {"Content-Type": "text/plain"}, b"relay: upstream interrupted; request not replayed\n", None, reason
     finally:
@@ -712,6 +714,15 @@ class Handler(BaseHTTPRequestHandler):
         deadline = time.monotonic() + ARGS.total_budget
         attempt_no = 0
         last = None
+        flushed = None
+
+        def flush_on_timeout(resp_headers, prefix):
+            nonlocal flushed
+            log(f"[{cport}] buffer_timeout={commit_window:g}s; committing without replay")
+            log(f"[{cport}] attempt {attempt_no}: ok, streaming")
+            self._start_stream(resp_headers, prefix)
+            flushed = prefix
+
         while True:
             if self._client_gone():
                 # Codex cancelled the turn or exited; stop burning upstream quota.
@@ -733,7 +744,11 @@ class Handler(BaseHTTPRequestHandler):
                 min(deadline, time.monotonic() + commit_window), self._client_gone,
                 stream_idle_timeout=getattr(ARGS, "stream_idle_timeout", None),
                 buffer_response=buffering,
+                on_buffer_timeout=flush_on_timeout,
             )
+            if mode == "closed":
+                log(f"[{cport}] stream ended: {resp}; terminal=none; not replayed")
+                return
             if mode == "stream":
                 if getattr(conn, "_relay_prelude_cap_hit", False):
                     log(f"[{cport}] prelude_cap_hit limit={len(prelude)}B; committing without replay")
@@ -741,10 +756,9 @@ class Handler(BaseHTTPRequestHandler):
                     log(f"[{cport}] prelude_cap_hit limit={len(prelude)}B; committing without replay")
                 if getattr(conn, "_relay_buffer_cap_hit", False):
                     log(f"[{cport}] buffer_cap_hit limit={len(prelude)}B; committing without replay")
-                if getattr(conn, "_relay_buffer_timeout_hit", False):
-                    log(f"[{cport}] buffer_timeout={commit_window:g}s; committing without replay")
-                log(f"[{cport}] attempt {attempt_no}: ok, streaming")
-                self._stream_back(resp_headers, prelude, conn, resp)
+                if flushed is None:
+                    log(f"[{cport}] attempt {attempt_no}: ok, streaming")
+                self._stream_back(resp_headers, prelude, conn, resp, flushed)
                 return
             if mode == "buffered":
                 log(f"[{cport}] attempt {attempt_no}: ok, buffered ({len(prelude)}B)")
@@ -803,7 +817,21 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _stream_back(self, resp_headers, prelude, conn, resp):
+    def _start_stream(self, resp_headers, prelude):
+        self.send_response(200)
+        ctype = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), "text/event-stream")
+        self.send_header("Content-Type", ctype)
+        for key, value in resp_headers.items():
+            if key.lower() not in HOP_BY_HOP | {"content-type", "cache-control"}:
+                self.send_header(key, value)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(prelude)
+        self.wfile.flush()
+
+    def _stream_back(self, resp_headers, prelude, conn, resp, flushed=None):
         # Once committed, preserve all bytes and close even if header delivery fails.
         started = time.monotonic()
         forwarded = 0
@@ -831,18 +859,13 @@ class Handler(BaseHTTPRequestHandler):
                                       code if isinstance(code, str) and code in OVERLOAD_CODES else "other")
                         retry_delay = event_delay(error)
         try:
-            self.send_response(200)
-            ctype = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), "text/event-stream")
-            self.send_header("Content-Type", ctype)
-            for key, value in resp_headers.items():
-                if key.lower() not in HOP_BY_HOP | {"content-type", "cache-control"}:
-                    self.send_header(key, value)
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            self.wfile.write(prelude)
-            self.wfile.flush()
+            if flushed is None:
+                self._start_stream(resp_headers, prelude)
+            else:
+                forwarded += len(flushed)
+                observe(flushed)
+                self.wfile.write(prelude)
+                self.wfile.flush()
             forwarded += len(prelude)
             observe(prelude)
             while True:
