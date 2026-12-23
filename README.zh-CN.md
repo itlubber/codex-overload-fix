@@ -283,6 +283,10 @@ python relay\relay.py --port 8787 --proxy http://127.0.0.1:7897 --log relay.log
 
 中继必须能通过你 Codex 平时用的出口访问 `chatgpt.com`。如果机器级代理已经覆盖了，就不用加 `--proxy`。
 
+对于 `/models` 和 `/responses`，中继读完上游 HTTP 响应后可复用已验证的 TLS 隧道。最多保留 8 条空闲连接，每条空闲 20 秒后过期。不同代理、上游地址或账号凭据的连接相互隔离，同一条连接一次只处理一个请求。日志出现 `upstream: reused TLS tunnel` 表示本次省去了一次握手。
+
+遇到 `connect error: SSLEOFError` 时，可按时间对照代理的出站连接日志。代理可能已接受 CONNECT，随后连接节点失败。模型请求发出前的握手失败可以重试。POST 发出后如果传输中断，中继会向 Codex 返回错误，避免重复调用。
+
 ### 手动启动
 
 任何有 Python 3.9+ 的系统都能跑，不用安装脚本，不设自启动：

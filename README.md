@@ -283,6 +283,10 @@ python relay\relay.py --port 8787 --proxy http://127.0.0.1:7897 --log relay.log
 
 The relay must reach `chatgpt.com` through whatever egress your Codex normally uses. If your machine-level proxy already covers it, omit `--proxy`.
 
+For `/models` and `/responses`, the relay can reuse a verified TLS tunnel after reading the complete HTTP response. It keeps up to eight idle tunnels for 20 seconds each, separated by proxy, upstream and account credentials. Each tunnel serves one request at a time. A log entry of `upstream: reused TLS tunnel` means the request skipped a new handshake.
+
+If you see `connect error: SSLEOFError`, compare the timestamp with the proxy's outbound connection log. A proxy can accept CONNECT and then fail to reach its node. Model requests can retry a failed handshake before sending the POST. A transport failure after sending the POST is returned to Codex without replay.
+
 ### Manual start
 
 Any OS with Python 3.9+ — no install script, no autostart:

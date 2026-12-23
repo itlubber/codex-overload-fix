@@ -1,5 +1,6 @@
 """Isolated HTTP tests for retry, streaming, privacy and local identity."""
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import http.client
@@ -55,6 +56,20 @@ class MockUpstream(BaseHTTPRequestHandler):
 
 def event(value):
     return b'data: ' + json.dumps(value).encode() + b'\n\n'
+
+
+def tls_contexts(tmp):
+    git_openssl = Path(r'C:\Program Files\Git\usr\bin\openssl.exe')
+    openssl = str(git_openssl) if git_openssl.exists() else shutil.which('openssl')
+    if not openssl:
+        raise unittest.SkipTest('openssl not available for disposable TLS fixture')
+    cert, key = Path(tmp) / 'cert.pem', Path(tmp) / 'key.pem'
+    subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
+                    '-days', '1', '-out', str(cert), '-keyout', str(key)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+    return server, ssl.create_default_context(cafile=str(cert))
 
 
 class RelayStartupTests(unittest.TestCase):
@@ -511,6 +526,198 @@ class RelayTests(unittest.TestCase):
             self.assertFalse(identity.check(path, self.server.server_port, different))
 
 
+class ProxyTunnelTests(unittest.TestCase):
+    """Exercise real HTTP CONNECT, TLS and HTTP/1.1 framing on loopback."""
+
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            context, cls.client_context = tls_contexts(tmp)
+
+        class Origin(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                cls.requests.append((self.client_address, self.path, body))
+                if body == b'{"model":"slow"}':
+                    cls.in_flight.set()
+                    cls.release.wait(3)
+                if body == b'{"model":"disconnect"}':
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                if body == b'{"model":"close"}':
+                    self.send_header('Connection', 'close')
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                payload = event({'type': 'response.completed', 'response': json.loads(body)})
+                self.wfile.write(b'%x\r\n' % len(payload) + payload + b'\r\n0\r\n\r\n')
+                if body == b'{"model":"stale"}':
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    cls.peer_closed.set()
+
+            def do_GET(self):
+                cls.requests.append((self.client_address, self.path, b''))
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+        class Tunnel(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_CONNECT(self):
+                cls.tunnels.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                if cls.drop_first and len(cls.tunnels) == 1:
+                    # The proxy accepts CONNECT, then fails to dial its node.
+                    self.connection.recv(4096)
+                    self.close_connection = True
+                    return
+                with context.wrap_socket(self.connection, server_side=True) as tls:
+                    Origin(tls, self.client_address, self.server)
+
+        cls.proxy = relay.LocalRelayServer(('127.0.0.1', 0), Tunnel)
+        cls.local = relay.LocalRelayServer(('127.0.0.1', 0), relay.Handler)
+        for server in (cls.proxy, cls.local):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cls.addClassCleanup(server.server_close)
+            cls.addClassCleanup(server.shutdown)
+
+    def setUp(self):
+        type(self).requests = []
+        type(self).tunnels = []
+        type(self).drop_first = False
+        type(self).peer_closed = threading.Event()
+        type(self).in_flight = threading.Event()
+        type(self).release = threading.Event()
+        relay.ARGS = types.SimpleNamespace(
+            upstream_host='localhost', upstream_port=443, upstream_scheme='https',
+            upstream_prefix='', log='', total_budget=5, max_attempts=3, timeout=3,
+            commit_deadline=3, buffer_response=True, buffer_timeout=3,
+            backoff_max=0, backoff_base=0, identity_key=b'', relay_digest='')
+        for patch in (mock.patch.object(relay, 'TUNNELS', relay.IdleTunnels()),
+                      mock.patch.object(relay, 'resolve_proxy', return_value=self.proxy.server_address),
+                      mock.patch.object(ssl, '_create_default_https_context', return_value=self.client_context)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(relay.TUNNELS.close)
+
+    def call(self, model, account='one'):
+        client = http.client.HTTPConnection(*self.local.server_address, timeout=6)
+        with contextlib.closing(client):
+            headers = {'ChatGPT-Account-Id': account, 'Authorization': 'Bearer synthetic'}
+            if model is None:
+                client.request('GET', '/models', headers=headers)
+            else:
+                body = json.dumps({'model': model}, separators=(',', ':')).encode()
+                client.request('POST', '/responses', body, headers)
+            response = client.getresponse()
+            data = response.read()
+            if model == 'disconnect':
+                self.assertEqual(response.status, 502)
+                self.assertIn(b'not replayed', data)
+            else:
+                self.assertEqual(response.status, 200)
+                expected = event({'type': 'response.completed', 'response': {'model': model}})
+                self.assertEqual(data, b'{}' if model is None else expected)
+
+    def test_models_buffered_and_streaming_share_one_verified_tunnel(self):
+        self.call(None)
+        self.call('first')
+        relay.ARGS.buffer_response = False
+        self.call('second')
+        self.call('close')
+        self.assertEqual(self.tunnels, ['localhost:443'])
+        self.assertEqual([p for _, p, _ in self.requests], ['/models'] + ['/responses'] * 3)
+
+    def test_tls_eof_after_connect_retries_handshake_and_sends_post_once(self):
+        type(self).drop_first = True
+        self.call('first')
+        self.call('close')
+        self.assertEqual(len(self.tunnels), 2)
+        self.assertEqual([json.loads(body)['model'] for _, _, body in self.requests], ['first', 'close'])
+
+    def test_account_switch_and_connection_close_require_fresh_tunnels(self):
+        self.call('first')
+        self.call('close', 'two')
+        self.call('close', 'two')
+        self.call('close')
+        clients = [addr for addr, _, _ in self.requests]
+        self.assertNotEqual(clients[0], clients[1])
+        self.assertNotEqual(clients[1], clients[2])
+        self.assertEqual(clients[0], clients[3])
+
+    def test_concurrent_call_cannot_take_an_in_flight_tunnel(self):
+        self.call('first')
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            slow = pool.submit(self.call, 'slow')
+            try:
+                self.assertTrue(self.in_flight.wait(2))
+                self.call('other')
+            finally:
+                self.release.set()
+            slow.result(timeout=4)
+        clients = [addr for addr, _, _ in self.requests]
+        self.assertEqual(clients[0], clients[1])
+        self.assertNotEqual(clients[1], clients[2])
+
+    def test_changed_proxy_cannot_take_previous_proxy_tunnel(self):
+        self.call('first')
+        with relay.LocalRelayServer(('127.0.0.1', 0), self.proxy.RequestHandlerClass) as other:
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            try:
+                with mock.patch.object(relay, 'resolve_proxy', return_value=other.server_address):
+                    self.call('close')
+            finally:
+                other.shutdown()
+        self.assertEqual(len(self.tunnels), 2)
+
+    def test_post_interrupted_after_send_on_reused_tunnel_is_not_replayed(self):
+        self.call('first')
+        self.call('disconnect')
+        self.call('close')
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(len(self.tunnels), 2)
+
+    def test_peer_closed_idle_tunnel_replaced_before_post(self):
+        self.call('stale')
+        self.assertTrue(self.peer_closed.wait(2))
+        self.call('close')
+        self.assertEqual(len(self.tunnels), 2)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_expired_tunnel_is_not_used_for_new_post(self):
+        with mock.patch.object(relay.TUNNELS, 'ttl', 0):
+            self.call('first')
+        self.call('close')
+        self.assertEqual(len(self.tunnels), 2)
+
+    def test_client_aborting_model_list_does_not_trigger_another_response(self):
+        class Disconnected(relay.Handler):
+            def __init__(self):
+                self.wfile = mock.Mock()
+                self.wfile.write.side_effect = ConnectionAbortedError()
+                self.request_version = 'HTTP/1.1'
+                self.requestline = 'GET /models HTTP/1.1'
+                self.command = 'GET'
+                self.client_address = ('127.0.0.1', 1)
+
+        handler = Disconnected()
+        handler._passthrough('/models', {}, b'')
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(handler.wfile.write.call_count, 1)
+        self.assertEqual(len(self.requests), 1)
+
+
 class FramingAndCancellationTests(unittest.TestCase):
     def test_bounded_frames_skip_whole_event_and_resume_at_delimiter(self):
         for newline in (b'\n', b'\r', b'\r\n'):
@@ -571,15 +778,8 @@ class FramingAndCancellationTests(unittest.TestCase):
                 worker.join(2)
 
     def test_https_stream_survives_read_polling_and_commit_deadline(self):
-        git_openssl = Path(r'C:\Program Files\Git\usr\bin\openssl.exe')
-        openssl = str(git_openssl) if git_openssl.exists() else shutil.which('openssl')
-        if not openssl:
-            self.skipTest('openssl not available for disposable TLS fixture')
         with tempfile.TemporaryDirectory() as tmp:
-            cert, key = Path(tmp) / 'cert.pem', Path(tmp) / 'key.pem'
-            subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
-                            '-days', '1', '-out', str(cert), '-keyout', str(key)],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            context, client_context = tls_contexts(tmp)
             first = event({'type': 'response.output_text.delta', 'delta': 'test'})
             last = event({'type': 'response.completed'})
             class SlowTLS(BaseHTTPRequestHandler):
@@ -595,12 +795,9 @@ class FramingAndCancellationTests(unittest.TestCase):
                     time.sleep(0.5)
                     self.wfile.write(last)
             server = relay.LocalRelayServer(('127.0.0.1', 0), SlowTLS)
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(cert, key)
             server.socket = context.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            client_context = ssl.create_default_context(cafile=str(cert))
             client_context.check_hostname = False  # isolated localhost fixture certificate
             try:
                 with mock.patch.object(relay, 'upstream_connection', side_effect=lambda timeout: http.client.HTTPSConnection('127.0.0.1', server.server_port, timeout=timeout, context=client_context)):

@@ -385,10 +385,88 @@ def upstream_connection(timeout):
         phost, pport = proxy
         conn = http.client.HTTPSConnection(phost, pport, timeout=timeout)
         conn.set_tunnel(host, port)
+        conn._relay_route = (proxy, host, port)
         return conn
     if ARGS.upstream_scheme == "http":
         return http.client.HTTPConnection(host, port, timeout=timeout)
     return http.client.HTTPSConnection(host, port, timeout=timeout)
+
+
+class IdleTunnels:
+    """Exclusively lend recently drained TLS sockets, never HTTP parser state."""
+    def __init__(self, limit=8, ttl=20):
+        self.limit, self.ttl = limit, ttl
+        self.idle = []
+        self.lock = threading.Lock()
+
+    def expire(self):
+        with self.lock:
+            now = time.monotonic()
+            while self.idle and self.idle[0][0] <= now:
+                self.idle.pop(0)[2].close()
+
+    def close(self):
+        with self.lock:
+            while self.idle:
+                self.idle.pop()[2].close()
+
+    def put(self, key, sock):
+        with self.lock:
+            self.idle.append((time.monotonic() + self.ttl, key, sock))
+            if len(self.idle) > self.limit:
+                self.idle.pop(0)[2].close()
+
+    def take(self, key, timeout):
+        with self.lock:
+            for i in reversed(range(len(self.idle))):
+                expires, route, sock = self.idle[i]
+                if route != key:
+                    continue
+                self.idle.pop(i)
+                try:
+                    # Readability could mean EOF, a TLS alert or leftover data.
+                    if expires > time.monotonic() and not sock.pending() and not any(
+                            select.select([sock], [], [sock], 0)):
+                        sock.settimeout(timeout)  # undo WatchedSocket's read polling
+                        return sock
+                except (OSError, ValueError):
+                    pass
+                sock.close()
+        return None
+
+
+TUNNELS = IdleTunnels()
+
+
+def connect_upstream(conn, headers):
+    route = getattr(conn, "_relay_route", None)
+    if route is not None:
+        # Keep sessions isolated without retaining credentials in the pool.
+        identity = sorted((k.lower(), v) for k, v in headers.items() if k.lower() in (
+            "authorization", "chatgpt-account-id", "cookie", "openai-organization", "openai-project", "x-api-key"))
+        key = (route, hashlib.sha256(json.dumps(identity).encode()).digest())
+        conn._relay_pool_key = key
+        conn.sock = TUNNELS.take(key, conn.timeout)
+        if conn.sock is not None:
+            log("upstream: reused TLS tunnel")
+            return
+    conn.connect()
+
+
+def finish_upstream(conn, resp, complete, watch=None):
+    if watch:
+        watch.close()
+        complete = complete and not watch.reason and not watch.thread.is_alive()
+    key = getattr(conn, "_relay_pool_key", None)
+    reusable = (complete and key is not None and conn.sock is not None and
+                resp.status == 200 and not resp.will_close and
+                (resp.length == 0 or (resp.chunked and resp.isclosed())))
+    if hasattr(resp, "close"):
+        resp.close()
+    if reusable:
+        sock, conn.sock = conn.sock, None
+        TUNNELS.put(key, sock.sock if isinstance(sock, WatchedSocket) else sock)
+    conn.close()
 
 
 def read_request_body(handler):
@@ -454,12 +532,13 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
     conn = upstream_connection(min(timeout, max(0.05, commit_by - time.monotonic())))
     watch = ConnectionWatch(conn, cancelled, commit_by)
     retained = False
+    complete = False
     resp = None
     buffered = bytearray()
     parser = None
     try:
         try:
-            conn.connect()
+            connect_upstream(conn, headers)
         except (OSError, http.client.HTTPException) as exc:
             return "retry", 0, {}, b"", None, "connect error: " + type(exc).__name__
         watch.sock = conn.sock
@@ -521,6 +600,7 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
                             _, error = event_details(payload)
                             response_headers.event_retry_after = event_delay(error)
                             return "retry", 200, response_headers, bytes(buffered), None, info
+                    complete = True
                     return "buffered", 200, response_headers, bytes(buffered), None, None
                 buffered.extend(chunk)
                 if not ctype:
@@ -591,10 +671,7 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
         return "passthrough", status, {"Content-Type": "text/plain"}, b"relay: upstream interrupted; request not replayed\n", None, reason
     finally:
         if not retained:
-            watch.close()
-            if resp is not None:
-                resp.close()
-            conn.close()
+            finish_upstream(conn, resp, complete, watch)
 
 
 def analyze(handler, body):
@@ -653,6 +730,9 @@ def analyze(handler, body):
 
 
 class LocalRelayServer(ThreadingHTTPServer):
+    def service_actions(self):
+        TUNNELS.expire()
+
     def server_bind(self):
         # HTTPServer.server_bind performs reverse DNS before listen(). That can
         # block indefinitely on macOS even though this server is loopback-only.
@@ -804,18 +884,26 @@ class Handler(BaseHTTPRequestHandler):
     def _passthrough(self, path, headers, body):
         started = time.time()
         conn = upstream_connection(ARGS.timeout)
+        resp = None
+        complete = False
         try:
+            if self.command == "GET" and urlsplit(path).path.endswith("/models"):
+                connect_upstream(conn, headers)
             conn.request(self.command, path, body=body or None, headers=headers)
             resp = conn.getresponse()
             data = resp.read()
-            self._send_simple(resp.status, dict(resp.getheaders()), data)
-            log(f"[{self.client_address[1]}] {self.command} {path} -> {resp.status} "
-                f"{len(data)}B in {time.time() - started:.1f}s")
+            complete = True
         except Exception as exc:  # noqa: BLE001
             log(f"[{self.client_address[1]}] {self.command} {path} -> error {exc!r}")
             self._send_simple(502, {"Content-Type": "text/plain"}, f"relay: {exc}\n".encode())
+            return
         finally:
-            conn.close()
+            finish_upstream(conn, resp, complete)
+        if not self._send_simple(resp.status, dict(resp.getheaders()), data):
+            log(f"[{self.client_address[1]}] {self.command} {path} -> client closed")
+            return
+        log(f"[{self.client_address[1]}] {self.command} {path} -> {resp.status} "
+            f"{len(data)}B in {time.time() - started:.1f}s")
 
     def _start_stream(self, resp_headers, prelude):
         self.send_response(200)
@@ -886,11 +974,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"[{cport}] stream ended: {outcome}; terminal={terminal}; "
                 f"forwarded={forwarded}B; elapsed={time.monotonic() - started:.1f}s; "
                 f"code={error_code}; retry_after={retry_delay:g}s; skipped_events={parser.skipped}; not replayed")
-            if watch:
-                watch.close()
-            if hasattr(resp, 'close'):
-                resp.close()
-            conn.close()
+            finish_upstream(conn, resp, outcome == "eof", watch)
 
     def _deliver_buffered(self, status, resp_headers, data):
         started = time.monotonic()
@@ -931,12 +1015,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
-        self.end_headers()
         self.close_connection = True
         try:
+            self.end_headers()
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except ConnectionError:
+            return False
+        return True
 
     do_GET = _proxy
     do_POST = _proxy
@@ -1074,6 +1159,9 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        srv.server_close()
+        TUNNELS.close()
 
 
 if __name__ == "__main__":
